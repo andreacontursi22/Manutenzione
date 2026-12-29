@@ -1,0 +1,7 @@
+# Dataset locale (non tracciare su Git)
+DATA_Challenge-PHME-2026/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
