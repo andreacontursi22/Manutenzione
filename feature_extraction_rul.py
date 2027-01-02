@@ -13,6 +13,7 @@ Causalita' (zero leakage): ogni feature al ciclo t usa solo cicli <= t.
 - le colonne 'rul' e 'eol_frac' sono TARGET/analisi: mai usarle come feature
 """
 import json
+import os
 import re
 from multiprocessing import Pool
 from pathlib import Path
@@ -21,8 +22,13 @@ import numpy as np
 import pandas as pd
 
 # ================== CONFIG (come in thermal_analysis_v3.py) ==================
-BASE_DIR = Path(r"C:\Users\contu\Desktop\MAGISTRALE\Manutenzione\DATA_Challenge-PHME-2026")
-OUT_DIR = BASE_DIR.parent / "features_rul"
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_LOCAL_DATA = _SCRIPT_DIR / "DATA_Challenge-PHME-2026"
+_FALLBACK_DATA = Path(r"C:\Users\contu\Desktop\MAGISTRALE\Manutenzione\DATA_Challenge-PHME-2026")
+BASE_DIR = Path(os.environ["PHME_DATA_DIR"]) if "PHME_DATA_DIR" in os.environ else (
+    _LOCAL_DATA if _LOCAL_DATA.is_dir() else _FALLBACK_DATA
+)
+OUT_DIR = _SCRIPT_DIR / "features_rul"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 K_CAUSAL = 20          # baseline iniziale causale (primi K cicli validi)
@@ -137,14 +143,21 @@ def add_baseline(df, k):
     return df
 
 
-def fit_betas(train_runs, k):
-    """beta_regime pooled su Train: pendenza (per l'origine) di d_X su d_temp nei primi K cicli di ogni run."""
+def fit_betas(train_runs, k, skip_start=4, max_frac=0.15):
+    """
+    beta_regime pooled sul solo Train: pendenza sui livelli centrati (mediana)
+    nei primi min(k, max_frac * N) cicli validi dopo skip_start (escl. transitorio di avvio
+    e limitato su run corte per evitare confondimento con degrado precoce).
+    """
     betas = {}
     for reg, g in train_runs.groupby("regime"):
         num = {"I": 0.0, "V": 0.0, "P": 0.0}
         den = 0.0
         for _, r in g.groupby("run"):
-            h = r.iloc[:k]
+            n_end = min(k, max(K_CAUSAL, int(max_frac * len(r))))
+            h = r.iloc[skip_start:n_end]
+            if len(h) < 10:
+                continue
             dT = (h["temp"] - h["temp"].median()).to_numpy()
             den += (dT ** 2).sum()
             for n, c in (("I", "i_rms"), ("V", "v_rms"), ("P", "p")):
@@ -204,7 +217,8 @@ def main():
 
     # beta pooled sul Train e residui r_I / r_V / r_P
     betas = fit_betas(all_[all_["split"] == "Train"], BETA_K)
-    json.dump(betas, open(OUT_DIR / "betas_regime.json", "w"), indent=2)
+    with open(OUT_DIR / "betas_regime.json", "w", encoding="utf-8") as f_out:
+        json.dump(betas, f_out, indent=2)
     print("beta_regime:", json.dumps(betas))
     parts = [add_residuals(g.copy(), betas) for _, g in all_.groupby(["split", "run"], sort=False)]
     all_ = pd.concat(parts, ignore_index=True)
@@ -213,10 +227,11 @@ def main():
     all_ = pd.concat([add_rolling(g.copy(), ROLL_WIN) for _, g in all_.groupby(["split", "run"], sort=False)],
                      ignore_index=True)
 
-    # metadati di run (solo informazione dai primi K cicli) + indici di analisi
-    first = all_.groupby(["split", "run"]).apply(lambda g: g["vbus_sag"].iloc[:K_CAUSAL].median(), include_groups=False)
-    cl = {k_: ("alto" if v > VBUS_THR else "basso") for k_, v in first.items()}
-    all_["vbus_cluster"] = [cl[(s, r)] for s, r in zip(all_["split"], all_["run"])]
+    # metadati di run strettamente causali (vbus_cluster expanding su 1..K, poi fisso) + indici di analisi
+    vbus_base = all_.groupby(["split", "run"], sort=False)["vbus_sag"].transform(
+        lambda s: causal_baseline(s.reset_index(drop=True), K_CAUSAL).to_numpy()
+    )
+    all_["vbus_cluster"] = np.where(vbus_base > VBUS_THR, "alto", "basso")
     all_["strata"] = all_["regime"] + "_" + all_["vbus_cluster"]
     all_["n_cycles"] = all_.groupby(["split", "run"])["cycle"].transform("size")
     all_["pos_in_run"] = all_.groupby(["split", "run"]).cumcount() + 1
@@ -224,8 +239,8 @@ def main():
     all_["eol_frac"] = all_["pos_in_run"] / all_["n_cycles"] # SOLO analisi (usa la lunghezza totale)
 
     run_table = (all_.groupby(["split", "run"])
-                 .agg(regime=("regime", "first"), vbus_cluster=("vbus_cluster", "first"),
-                      strata=("strata", "first"), n_cycles=("n_cycles", "first")).reset_index())
+                 .agg(regime=("regime", "first"), vbus_cluster=("vbus_cluster", "last"),
+                      strata=("strata", "last"), n_cycles=("n_cycles", "first")).reset_index())
     run_table.to_csv(OUT_DIR / "run_table.csv", index=False)
 
     try:
